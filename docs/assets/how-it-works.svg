@@ -129,7 +129,7 @@
     <!-- Outcome metrics -->
     <g transform="translate(14, 196)">
       <text x="0" y="12" class="code-green" style="font-size:10.3px">✓ 5.84 MB wire (-86.6% vs Arch)</text>
-      <text x="0" y="32" class="code-green" style="font-size:10.3px">✓ 1.68 s @ 40 ms WAN RTT</text>
+      <text x="0" y="32" class="code-green" style="font-size:10.3px">✓ 0.98 s · macOS arm64 · 40 ms sim. RTT</text>
       <text x="0" y="52" class="code-green" style="font-size:10.3px">✓ Cold install: -14.2% vs tar.zst</text>
       <text x="0" y="72" class="code-green" style="font-size:10.3px">✓ 100% BLAKE3 + SHA-256 exact</text>
       <text x="0" y="92" class="muted" style="font-size:10.2px">  + CoW reflinks · ETag · --atomic</text>
