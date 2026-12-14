@@ -192,8 +192,10 @@ fn collect_rec(root: &Path, rel: &str, out: &mut Vec<ScannedEntry>) -> Result<()
 
 fn blake3_file_and_head(path: &Path) -> Result<([u8; 32], u64, Vec<u8>)> {
     let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let buf_sz = if file_len >= (1 << 20) { 2 * 1024 * 1024 } else { 256 * 1024 };
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; buf_sz];
     let mut head = Vec::with_capacity(16);
     let mut total = 0u64;
     loop {
@@ -205,7 +207,11 @@ fn blake3_file_and_head(path: &Path) -> Result<([u8; 32], u64, Vec<u8>)> {
             let take = (16 - head.len()).min(n);
             head.extend_from_slice(&buf[..take]);
         }
-        hasher.update(&buf[..n]);
+        if n >= 256 * 1024 {
+            hasher.update_rayon(&buf[..n]);
+        } else {
+            hasher.update(&buf[..n]);
+        }
         total += n as u64;
     }
     Ok((*hasher.finalize().as_bytes(), total, head))
@@ -302,19 +308,50 @@ fn choose_window_log(raw_size: u64) -> u32 {
     wl
 }
 
-fn zstd_compress_block(raw: &[u8], level: i32) -> Result<Vec<u8>> {
-    let mut c = zstd::bulk::Compressor::new(level)?;
+fn zstd_compress_block_with_ctx(
+    cctx: &mut zstd::zstd_safe::CCtx<'_>,
+    raw: &[u8],
+    level: i32,
+) -> Result<Vec<u8>> {
+    cctx.reset(zstd::zstd_safe::ResetDirective::SessionAndParameters)
+        .map_err(|e| anyhow::anyhow!("zstd reset: {}", zstd::zstd_safe::get_error_name(e)))?;
+    cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(level))
+        .map_err(|e| anyhow::anyhow!("zstd level: {}", zstd::zstd_safe::get_error_name(e)))?;
     let wl = choose_window_log(raw.len() as u64);
-    c.set_parameter(zstd::zstd_safe::CParameter::WindowLog(wl))?;
+    cctx.set_parameter(zstd::zstd_safe::CParameter::WindowLog(wl))
+        .map_err(|e| anyhow::anyhow!("zstd wlog: {}", zstd::zstd_safe::get_error_name(e)))?;
     if raw.len() > (4 << 20) {
-        c.set_parameter(zstd::zstd_safe::CParameter::EnableLongDistanceMatching(true))?;
+        cctx.set_parameter(zstd::zstd_safe::CParameter::EnableLongDistanceMatching(true))
+            .map_err(|e| anyhow::anyhow!("zstd ldm: {}", zstd::zstd_safe::get_error_name(e)))?;
     }
-    Ok(c.compress(raw)?)
+    let bound = zstd::zstd_safe::compress_bound(raw.len());
+    let mut out = vec![0u8; bound];
+    let n = cctx
+        .compress2(&mut out, raw)
+        .map_err(|e| anyhow::anyhow!("zstd compress2: {}", zstd::zstd_safe::get_error_name(e)))?;
+    out.truncate(n);
+    Ok(out)
 }
 
-fn zstd_compress_with_cdict(raw: &[u8], cdict: &zstd::dict::EncoderDictionary<'_>) -> Result<Vec<u8>> {
-    let mut c = zstd::bulk::Compressor::with_prepared_dictionary(cdict)?;
-    Ok(c.compress(raw)?)
+fn zstd_compress_block(raw: &[u8], level: i32) -> Result<Vec<u8>> {
+    let mut cctx = zstd::zstd_safe::CCtx::create();
+    zstd_compress_block_with_ctx(&mut cctx, raw, level)
+}
+
+fn zstd_compress_with_cdict_ctx<'a>(
+    cctx: &mut zstd::zstd_safe::CCtx<'a>,
+    raw: &[u8],
+    cdict: &zstd::zstd_safe::CDict<'a>,
+) -> Result<Vec<u8>> {
+    cctx.reset(zstd::zstd_safe::ResetDirective::SessionAndParameters)
+        .map_err(|e| anyhow::anyhow!("zstd reset: {}", zstd::zstd_safe::get_error_name(e)))?;
+    let bound = zstd::zstd_safe::compress_bound(raw.len());
+    let mut out = vec![0u8; bound];
+    let n = cctx
+        .compress_using_cdict(&mut out, raw, cdict)
+        .map_err(|e| anyhow::anyhow!("zstd compress_using_cdict: {}", zstd::zstd_safe::get_error_name(e)))?;
+    out.truncate(n);
+    Ok(out)
 }
 
 fn zstd_compress_with_cdict_reuse<'a>(
@@ -377,8 +414,14 @@ fn train_zstd_dict(samples: &[&[u8]], dict_size: usize) -> Option<Vec<u8>> {
     zstd::dict::from_samples(samples, dict_size).ok()
 }
 
-fn zstd_compress_prefix(prefix: &[u8], target: &[u8], level: i32) -> Result<Vec<u8>> {
-    let mut cctx = zstd::zstd_safe::CCtx::create();
+fn zstd_compress_prefix_with_ctx(
+    cctx: &mut zstd::zstd_safe::CCtx<'static>,
+    prefix: &[u8],
+    target: &[u8],
+    level: i32,
+) -> Result<Vec<u8>> {
+    cctx.reset(zstd::zstd_safe::ResetDirective::SessionAndParameters)
+        .map_err(|e| anyhow::anyhow!("zstd reset: {}", zstd::zstd_safe::get_error_name(e)))?;
     cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(level))
         .map_err(|e| anyhow::anyhow!("zstd param: {}", zstd::zstd_safe::get_error_name(e)))?;
     cctx.set_parameter(zstd::zstd_safe::CParameter::WindowLog(24))
@@ -386,16 +429,28 @@ fn zstd_compress_prefix(prefix: &[u8], target: &[u8], level: i32) -> Result<Vec<
     cctx.set_parameter(zstd::zstd_safe::CParameter::EnableLongDistanceMatching(true))
         .map_err(|e| anyhow::anyhow!("zstd ldm: {}", zstd::zstd_safe::get_error_name(e)))?;
     if !prefix.is_empty() {
-        cctx.ref_prefix(prefix)
+        // SAFETY: `prefix` stays valid for the duration of `compress2`, and we clear the prefix
+        // reference via `ref_prefix(&[])` immediately after `compress2` returns (even on error).
+        let pref_static: &'static [u8] =
+            unsafe { std::slice::from_raw_parts(prefix.as_ptr(), prefix.len()) };
+        cctx.ref_prefix(pref_static)
             .map_err(|e| anyhow::anyhow!("zstd ref_prefix: {}", zstd::zstd_safe::get_error_name(e)))?;
     }
     let bound = zstd::zstd_safe::compress_bound(target.len());
     let mut out = vec![0u8; bound];
-    let n = cctx
-        .compress2(&mut out, target)
+    let res = cctx.compress2(&mut out, target);
+    if !prefix.is_empty() {
+        let _ = cctx.ref_prefix(&[]);
+    }
+    let n = res
         .map_err(|e| anyhow::anyhow!("zstd compress2: {}", zstd::zstd_safe::get_error_name(e)))?;
     out.truncate(n);
     Ok(out)
+}
+
+fn zstd_compress_prefix(prefix: &[u8], target: &[u8], level: i32) -> Result<Vec<u8>> {
+    let mut cctx = zstd::zstd_safe::CCtx::create();
+    zstd_compress_prefix_with_ctx(&mut cctx, prefix, target, level)
 }
 
 fn zstd_decompress_prefix_into<'a>(
@@ -1012,10 +1067,10 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
 
     // Step 4: Parallel zstd compression!
     // Group blocks sharing the SAME `(entry_idx, pref_off, pref_len)` stripe prefix so we build
-    // ONE `EncoderDictionary` per 1 MiB stripe (instead of rebuilding per 16 KiB chunk -> ~5x faster encode!)
-    let prepared_cdicts: Vec<zstd::dict::EncoderDictionary<'_>> = dicts
+    // ONE `CDict` per 1 MiB stripe (instead of rebuilding per 16 KiB chunk -> ~5x faster encode!)
+    let prepared_cdicts: Vec<zstd::zstd_safe::CDict<'_>> = dicts
         .iter()
-        .map(|d| zstd::dict::EncoderDictionary::copy(d, opts.level))
+        .map(|d| zstd::zstd_safe::create_cdict(d, opts.level))
         .collect();
 
     let mut stripe_groups: HashMap<(u32, u64, u32), Vec<usize>> = HashMap::new();
@@ -1152,11 +1207,11 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
         }
     }
 
-    // 4a. Compress remaining non-prefix blocks in parallel
+    // 4a. Compress remaining non-prefix blocks in parallel (reusing per-thread CCtx)
     let non_pref_out: Vec<(usize, Vec<u8>)> = non_prefix_blocks
         .par_iter()
         .filter(|&&bi| !seq_split_done[bi])
-        .map(|&bi| -> Result<(usize, Vec<u8>)> {
+        .map_init(zstd::zstd_safe::CCtx::create, |cctx, &bi| -> Result<(usize, Vec<u8>)> {
             let (start, end, raw_sz, dict_id, _) = block_ranges[bi];
             let mut raw = vec![0u8; raw_sz as usize];
             for ch in &uniq_chunks[start..end] {
@@ -1170,9 +1225,9 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                 apply_chunk_xform(dst, ch.xform, true);
             }
             let c = if dict_id > 0 {
-                zstd_compress_with_cdict(&raw, &prepared_cdicts[(dict_id - 1) as usize])?
+                zstd_compress_with_cdict_ctx(cctx, &raw, &prepared_cdicts[(dict_id - 1) as usize])?
             } else {
-                zstd_compress_block(&raw, opts.level)?
+                zstd_compress_block_with_ctx(cctx, &raw, opts.level)?
             };
             Ok((bi, c))
         })
@@ -2540,25 +2595,19 @@ pub fn sync_from_source(
         sig_verified: arch.sig_verified,
     });
 
-    // Step 1: Index local installed `base_dir` (whole-file BLAKE3 + FastCDC chunks + canonical ELF/Mach-O chunks!)
-    // Memory optimization: we NEVER hold full canonical binary buffers in RAM across indexing!
-    // Instead we store only lightweight `(PathBuf, offset, len)` metadata (~40 B/chunk) and materialize
-    // matched canonical binaries ONE AT A TIME on demand during Step 3!
-    #[derive(Clone)]
-    enum LocalChunkSrc {
-        FileSlice(PathBuf, u64, u32),
-        CanonBinSlice(PathBuf, usize, usize), // (base_file_path, canon_off, len)
-    }
+    // Step 1: Index local installed `base_dir` (whole-file BLAKE3 + FastCDC chunks; canonical ELF/Mach-O/PE
+    // binaries are deferred until after whole-file clones & target chunk needs are known so we read and
+    // canonicalize each base binary AT MOST ONCE, and skip it completely if no canonical chunks remain!)
     let short_ch = arch.hdr.has_short_chunk_hash();
+    let use_cdc = arch.hdr.is_cdc();
+    let use_canon = arch.hdr.is_elf_canon();
+    let cdc_cfg = CdcConfig::from_avg_kb((arch.hdr.cdc_avg_kb as usize).max(4));
     let mut local_files: HashMap<[u8; 32], PathBuf> = HashMap::new();
-    let mut local_chunks: HashMap<[u8; 32], LocalChunkSrc> = HashMap::new();
+    let mut local_chunks: HashMap<[u8; 32], (PathBuf, u64, u32)> = HashMap::new();
     let mut base_canon_paths: Vec<PathBuf> = Vec::new();
     if let Some(base) = base_dir {
         if base.is_dir() {
             let (_, _, base_entries) = collect_tree(base)?;
-            let use_cdc = arch.hdr.is_cdc();
-            let use_canon = arch.hdr.is_elf_canon();
-            let cdc_cfg = CdcConfig::from_avg_kb((arch.hdr.cdc_avg_kb as usize).max(4));
             type BaseFileIndex = ([u8; 32], PathBuf, bool, Vec<([u8; 32], u64, u32)>);
             let indexed: Vec<BaseFileIndex> = base_entries
                 .par_iter()
@@ -2584,41 +2633,7 @@ pub fn sync_from_source(
                     base_canon_paths.push(p.clone());
                 }
                 for (h, off, len) in v {
-                    local_chunks.entry(h).or_insert_with(|| LocalChunkSrc::FileSlice(p.clone(), off, len));
-                }
-            }
-            // Sequentially canonicalize & index large ELF/Mach-O/PE base binaries (in-place, 1 buffer in RAM!)
-            let order_inv = arch.hdr.is_order_invariant();
-            for p in base_canon_paths {
-                let data = fs::read(&p)?;
-                if let Some(ce) = try_canonicalize_elf_with_opts(data, order_inv) {
-                    if use_cdc {
-                        if arch.hdr.has_dicts() || arch.hdr.has_stripe_prefix() {
-                            let mut seg_list: Vec<(usize, usize)> = Vec::with_capacity(2 + ce.extra_cdc.len());
-                            if ce.tx_size > 0 { seg_list.push((ce.tx_off, ce.tx_size)); }
-                            if ce.ro_size > 0 { seg_list.push((ce.ro_off, ce.ro_size)); }
-                            seg_list.extend_from_slice(&ce.extra_cdc);
-                            for (s, sz) in seg_list {
-                                if sz > 0 && s + sz <= ce.body.len() {
-                                    let ranges = if s == ce.tx_off && !ce.oifs_fn_spans.is_empty() {
-                                        chunk_oifs_two_tier(&ce.body[s..s + sz], &ce.oifs_fn_spans, OIFS_SOLO_BYTES, OIFS_SMALL_AVG_BYTES)
-                                    } else {
-                                        chunk_ranges(&ce.body[s..s + sz], cdc_cfg)
-                                    };
-                                    for (ro, len) in ranges {
-                                        let off = s + ro;
-                                        let ch = chunk_hash_key(*blake3::hash(&ce.body[off..off + len]).as_bytes(), short_ch);
-                                        local_chunks.entry(ch).or_insert_with(|| LocalChunkSrc::CanonBinSlice(p.clone(), off, len));
-                                    }
-                                }
-                            }
-                        } else {
-                            for (off, len) in chunk_ranges(&ce.body, cdc_cfg) {
-                                let ch = chunk_hash_key(*blake3::hash(&ce.body[off..off + len]).as_bytes(), short_ch);
-                                local_chunks.entry(ch).or_insert_with(|| LocalChunkSrc::CanonBinSlice(p.clone(), off, len));
-                            }
-                        }
-                    }
+                    local_chunks.entry(h).or_insert_with(|| (p.clone(), off, len));
                 }
             }
         }
@@ -2746,29 +2761,22 @@ pub fn sync_from_source(
     }
 
     let mut file_local_hits: HashMap<PathBuf, Vec<(usize, u64, u32)>> = HashMap::new();
-    let mut canon_hits_by_src: HashMap<PathBuf, Vec<(usize, usize, usize)>> = HashMap::new();
-    let mut needed_blocks_map: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut unresolved_cids: Vec<usize> = Vec::new();
 
     for (cid, cm) in arch.manifest.chunks.iter().enumerate() {
         if chunk_writes[cid].is_empty() {
             continue;
         }
-        if let Some(src_hit) = local_chunks.get(&cm.blake3) {
-            match src_hit {
-                LocalChunkSrc::FileSlice(lp, loff, llen) if *llen == cm.len => {
-                    file_local_hits.entry(lp.clone()).or_default().push((cid, *loff, *llen));
-                    if reused_chunks_set.insert(cid) { reused_raw_bytes += cm.len as u64; }
-                    continue;
+        if let Some((lp, loff, llen)) = local_chunks.get(&cm.blake3) {
+            if *llen == cm.len {
+                file_local_hits.entry(lp.clone()).or_default().push((cid, *loff, *llen));
+                if reused_chunks_set.insert(cid) {
+                    reused_raw_bytes += cm.len as u64;
                 }
-                LocalChunkSrc::CanonBinSlice(lp, loff, llen) if *llen == cm.len as usize => {
-                    canon_hits_by_src.entry(lp.clone()).or_default().push((cid, *loff, *llen));
-                    if reused_chunks_set.insert(cid) { reused_raw_bytes += cm.len as u64; }
-                    continue;
-                }
-                _ => {}
+                continue;
             }
         }
-        needed_blocks_map.entry(cm.block_id).or_default().push(cid);
+        unresolved_cids.push(cid);
     }
     drop(local_chunks);
     drop(local_files);
@@ -2804,29 +2812,101 @@ pub fn sync_from_source(
         Ok(())
     })?;
 
-    // Stream canonical base binaries ONE AT A TIME IN-PLACE so peak RAM stays at 1x binary size (not 2x)!
-    let order_inv = arch.hdr.is_order_invariant();
-    for (base_path, items) in canon_hits_by_src {
-        let raw_base = fs::read(&base_path)?;
-        let ce = try_canonicalize_elf_with_opts(raw_base, order_inv)
-            .context("re-canonicalize local base binary")?;
-        let mut target_fds: HashMap<usize, File> = HashMap::new();
-        for (cid, loff, llen) in items {
-            let slice = &ce.body[loff..loff + llen];
-            if !chunk_hash_matches(blake3::hash(slice).as_bytes(), &arch.manifest.chunks[cid].blake3, short_ch) {
-                bail!("local canonical base chunk changed during sync");
+    // Single-pass canonical base binary reuse: read & canonicalize each base binary ONCE,
+    // hash chunks in parallel with Rayon, and immediately write matching chunks while `ce.body`
+    // is still in RAM (peak RSS bounded to 1× binary size). Skip entirely if no active non-cloned
+    // `FileCanonElf` target or no unresolved chunks remain!
+    let has_active_canon_target = arch.manifest.entries.iter().enumerate().any(|(fi, e)| {
+        active[fi] && !whole_file_done[fi] && matches!(e.body, EntryBody::FileCanonElf { .. })
+    });
+    if use_cdc && has_active_canon_target && !base_canon_paths.is_empty() && !unresolved_cids.is_empty() {
+        let mut needed_by_hash: HashMap<[u8; 32], Vec<usize>> = HashMap::with_capacity(unresolved_cids.len());
+        for &cid in &unresolved_cids {
+            needed_by_hash.entry(arch.manifest.chunks[cid].blake3).or_default().push(cid);
+        }
+        let order_inv = arch.hdr.is_order_invariant();
+        let segmented_cdc = arch.hdr.has_dicts() || arch.hdr.has_stripe_prefix();
+        for base_path in base_canon_paths {
+            if needed_by_hash.is_empty() {
+                break;
             }
-            for w in &chunk_writes[cid] {
-                if !w.is_sideband {
-                    let f = match target_fds.entry(w.file_idx) {
-                        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            v.insert(OpenOptions::new().write(true).open(&file_paths[w.file_idx])?)
+            let raw_base = fs::read(&base_path)?;
+            let Some(ce) = try_canonicalize_elf_with_opts(raw_base, order_inv) else {
+                continue;
+            };
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            if segmented_cdc {
+                let mut seg_list: Vec<(usize, usize)> = Vec::with_capacity(2 + ce.extra_cdc.len());
+                if ce.tx_size > 0 { seg_list.push((ce.tx_off, ce.tx_size)); }
+                if ce.ro_size > 0 { seg_list.push((ce.ro_off, ce.ro_size)); }
+                seg_list.extend_from_slice(&ce.extra_cdc);
+                for (s, sz) in seg_list {
+                    if sz > 0 && s + sz <= ce.body.len() {
+                        let sub = if s == ce.tx_off && !ce.oifs_fn_spans.is_empty() {
+                            chunk_oifs_two_tier(&ce.body[s..s + sz], &ce.oifs_fn_spans, OIFS_SOLO_BYTES, OIFS_SMALL_AVG_BYTES)
+                        } else {
+                            chunk_ranges(&ce.body[s..s + sz], cdc_cfg)
+                        };
+                        for (ro, len) in sub {
+                            ranges.push((s + ro, len));
                         }
-                    };
-                    file_write_all_at(f, slice, w.file_off)?;
+                    }
+                }
+            } else {
+                ranges = chunk_ranges(&ce.body, cdc_cfg);
+            }
+            let hashed: Vec<([u8; 32], usize, usize)> = ranges
+                .par_iter()
+                .map(|&(off, len)| {
+                    let ch = chunk_hash_key(*blake3::hash(&ce.body[off..off + len]).as_bytes(), short_ch);
+                    (ch, off, len)
+                })
+                .collect();
+            let mut target_fds: HashMap<(usize, bool), File> = HashMap::new();
+            for (ch, off, len) in hashed {
+                let Some(cids) = needed_by_hash.get_mut(&ch) else {
+                    continue;
+                };
+                let slice = &ce.body[off..off + len];
+                let mut i = 0;
+                while i < cids.len() {
+                    let cid = cids[i];
+                    if arch.manifest.chunks[cid].len as usize == len {
+                        cids.swap_remove(i);
+                        if reused_chunks_set.insert(cid) {
+                            reused_raw_bytes += len as u64;
+                        }
+                        for w in &chunk_writes[cid] {
+                            if !is_multi[w.file_idx] && !w.is_sideband {
+                                write_single_file(&file_paths[w.file_idx], arch.manifest.entries[w.file_idx].mode, slice)?;
+                            } else {
+                                let key = (w.file_idx, w.is_sideband);
+                                let f = match target_fds.entry(key) {
+                                    std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                                    std::collections::hash_map::Entry::Vacant(v) => {
+                                        let tp = if w.is_sideband { sideband_tmp_path(&file_paths[w.file_idx]) } else { file_paths[w.file_idx].clone() };
+                                        v.insert(OpenOptions::new().write(true).open(tp)?)
+                                    }
+                                };
+                                file_write_all_at(f, slice, w.file_off)?;
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if cids.is_empty() {
+                    needed_by_hash.remove(&ch);
                 }
             }
+        }
+    }
+
+    let mut needed_blocks_map: HashMap<u32, Vec<usize>> = HashMap::new();
+    for cid in unresolved_cids {
+        if !reused_chunks_set.contains(&cid) {
+            let cm = &arch.manifest.chunks[cid];
+            needed_blocks_map.entry(cm.block_id).or_default().push(cid);
         }
     }
 
@@ -3156,7 +3236,40 @@ pub fn sync_from_source(
                     }
                 }
             }
-            fs::write(&file_paths[eidx as usize], &entry_buf)?;
+            let ei = eidx as usize;
+            if !whole_file_done[ei] && is_multi[ei] {
+                let e = &arch.manifest.entries[ei];
+                match &e.body {
+                    EntryBody::FileCanonElf { size, blake3, .. } => {
+                        let sb_p = sideband_tmp_path(&file_paths[ei]);
+                        let sb = fs::read(&sb_p)?;
+                        let _ = fs::remove_file(&sb_p);
+                        reconstruct_elf(&mut entry_buf, &sb)?;
+                        drop(sb);
+                        let mut fh = blake3::Hasher::new();
+                        fh.update_rayon(&entry_buf);
+                        if entry_buf.len() as u64 != *size || *fh.finalize().as_bytes() != *blake3 {
+                            bail!("canonical binary reconstruction BLAKE3 mismatch on {}", e.rel);
+                        }
+                        write_single_file(&file_paths[ei], e.mode, &entry_buf)?;
+                        is_multi[ei] = false;
+                    }
+                    EntryBody::FileChunks { size, blake3, .. } => {
+                        let mut fh = blake3::Hasher::new();
+                        fh.update_rayon(&entry_buf);
+                        if entry_buf.len() as u64 != *size || *fh.finalize().as_bytes() != *blake3 {
+                            bail!("integrity verification failed on {}", e.rel);
+                        }
+                        write_single_file(&file_paths[ei], e.mode, &entry_buf)?;
+                        is_multi[ei] = false;
+                    }
+                    _ => {
+                        fs::write(&file_paths[ei], &entry_buf)?;
+                    }
+                }
+            } else {
+                fs::write(&file_paths[ei], &entry_buf)?;
+            }
         }
     }
 
@@ -3299,39 +3412,45 @@ pub fn create_diff_with_opts(
                                         c_new.sideband.len().div_ceil(DELTA_CHUNK_BYTES) as u32;
                                     let body_parts: Vec<(u32, Vec<u8>, usize)> = (0..n_body_chunks)
                                         .into_par_iter()
-                                        .map(|ci| -> Result<(u32, Vec<u8>, usize)> {
-                                            let off = (ci as usize) * DELTA_CHUNK_BYTES;
-                                            let end = (off + DELTA_CHUNK_BYTES).min(c_new.body.len());
-                                            let nslice = &c_new.body[off..end];
-                                            let o_off = if off >= c_old.body.len() {
-                                                c_old.body.len().saturating_sub(DELTA_CHUNK_BYTES)
-                                            } else {
-                                                off
-                                            };
-                                            let o_end = (o_off + DELTA_CHUNK_BYTES).min(c_old.body.len());
-                                            let oslice = &c_old.body[o_off..o_end];
-                                            let sa = zstd::bulk::compress(nslice, 3)?.len();
-                                            let df = zstd_compress_prefix(oslice, nslice, dlvl)?;
-                                            Ok(((end - off) as u32, df, sa))
-                                        })
+                                        .map_init(
+                                            || (zstd::zstd_safe::CCtx::create(), zstd::zstd_safe::CCtx::create()),
+                                            |(sa_ctx, delta_ctx), ci| -> Result<(u32, Vec<u8>, usize)> {
+                                                let off = (ci as usize) * DELTA_CHUNK_BYTES;
+                                                let end = (off + DELTA_CHUNK_BYTES).min(c_new.body.len());
+                                                let nslice = &c_new.body[off..end];
+                                                let o_off = if off >= c_old.body.len() {
+                                                    c_old.body.len().saturating_sub(DELTA_CHUNK_BYTES)
+                                                } else {
+                                                    off
+                                                };
+                                                let o_end = (o_off + DELTA_CHUNK_BYTES).min(c_old.body.len());
+                                                let oslice = &c_old.body[o_off..o_end];
+                                                let sa = zstd_compress_block_with_ctx(sa_ctx, nslice, 3)?.len();
+                                                let df = zstd_compress_prefix_with_ctx(delta_ctx, oslice, nslice, dlvl)?;
+                                                Ok(((end - off) as u32, df, sa))
+                                            },
+                                        )
                                         .collect::<Result<Vec<_>>>()?;
                                     let sb_parts: Vec<(u32, Vec<u8>, usize)> = (0..n_sb_chunks)
                                         .into_par_iter()
-                                        .map(|ci| -> Result<(u32, Vec<u8>, usize)> {
-                                            let off = (ci as usize) * DELTA_CHUNK_BYTES;
-                                            let end = (off + DELTA_CHUNK_BYTES).min(c_new.sideband.len());
-                                            let nslice = &c_new.sideband[off..end];
-                                            let o_off = if off >= c_old.sideband.len() {
-                                                c_old.sideband.len().saturating_sub(DELTA_CHUNK_BYTES)
-                                            } else {
-                                                off
-                                            };
-                                            let o_end = (o_off + DELTA_CHUNK_BYTES).min(c_old.sideband.len());
-                                            let oslice = &c_old.sideband[o_off..o_end];
-                                            let sa = zstd::bulk::compress(nslice, 3)?.len();
-                                            let df = zstd_compress_prefix(oslice, nslice, dlvl)?;
-                                            Ok(((end - off) as u32, df, sa))
-                                        })
+                                        .map_init(
+                                            || (zstd::zstd_safe::CCtx::create(), zstd::zstd_safe::CCtx::create()),
+                                            |(sa_ctx, delta_ctx), ci| -> Result<(u32, Vec<u8>, usize)> {
+                                                let off = (ci as usize) * DELTA_CHUNK_BYTES;
+                                                let end = (off + DELTA_CHUNK_BYTES).min(c_new.sideband.len());
+                                                let nslice = &c_new.sideband[off..end];
+                                                let o_off = if off >= c_old.sideband.len() {
+                                                    c_old.sideband.len().saturating_sub(DELTA_CHUNK_BYTES)
+                                                } else {
+                                                    off
+                                                };
+                                                let o_end = (o_off + DELTA_CHUNK_BYTES).min(c_old.sideband.len());
+                                                let oslice = &c_old.sideband[o_off..o_end];
+                                                let sa = zstd_compress_block_with_ctx(sa_ctx, nslice, 3)?.len();
+                                                let df = zstd_compress_prefix_with_ctx(delta_ctx, oslice, nslice, dlvl)?;
+                                                Ok(((end - off) as u32, df, sa))
+                                            },
+                                        )
                                         .collect::<Result<Vec<_>>>()?;
 
                                     let n_chunks = n_body_chunks + n_sb_chunks;
@@ -3398,27 +3517,30 @@ pub fn create_diff_with_opts(
 
                                 let pay_parts: Vec<(u32, Vec<u8>, usize)> = (0..n_pay_chunks)
                                     .into_par_iter()
-                                    .map(|ci| -> Result<(u32, Vec<u8>, usize)> {
-                                        let f_new = File::open(&e.full)?;
-                                        let f_old = File::open(&oe.full)?;
-                                        let rel_off = ci * DELTA_CHUNK_BYTES;
-                                        let nlen = (new_pay_len - rel_off).min(DELTA_CHUNK_BYTES);
-                                        let mut nbuf = vec![0u8; nlen];
-                                        file_read_exact_at(&f_new, &mut nbuf, (pay_new + rel_off) as u64)?;
-                                        let olen = if rel_off < old_pay_len {
-                                            (old_pay_len - rel_off).min(nlen)
-                                        } else {
-                                            0
-                                        };
-                                        let mut obuf = vec![0u8; olen];
-                                        if olen > 0 {
-                                            file_read_exact_at(&f_old, &mut obuf, (pay_old + rel_off) as u64)?;
-                                        }
-                                        let exp_sa = zstd::bulk::compress(&bf16_exp_plane_encode(&nbuf), 3)?.len();
-                                        let sub_planes = bf16_ordered_sub_encode(&obuf, &nbuf);
-                                        let df = zstd_compress_block(&sub_planes, dlvl)?;
-                                        Ok((nlen as u32, df, exp_sa))
-                                    })
+                                    .map_init(
+                                        || (zstd::zstd_safe::CCtx::create(), zstd::zstd_safe::CCtx::create()),
+                                        |(sa_ctx, delta_ctx), ci| -> Result<(u32, Vec<u8>, usize)> {
+                                            let f_new = File::open(&e.full)?;
+                                            let f_old = File::open(&oe.full)?;
+                                            let rel_off = ci * DELTA_CHUNK_BYTES;
+                                            let nlen = (new_pay_len - rel_off).min(DELTA_CHUNK_BYTES);
+                                            let mut nbuf = vec![0u8; nlen];
+                                            file_read_exact_at(&f_new, &mut nbuf, (pay_new + rel_off) as u64)?;
+                                            let olen = if rel_off < old_pay_len {
+                                                (old_pay_len - rel_off).min(nlen)
+                                            } else {
+                                                0
+                                            };
+                                            let mut obuf = vec![0u8; olen];
+                                            if olen > 0 {
+                                                file_read_exact_at(&f_old, &mut obuf, (pay_old + rel_off) as u64)?;
+                                            }
+                                            let exp_sa = zstd_compress_block_with_ctx(sa_ctx, &bf16_exp_plane_encode(&nbuf), 3)?.len();
+                                            let sub_planes = bf16_ordered_sub_encode(&obuf, &nbuf);
+                                            let df = zstd_compress_block_with_ctx(delta_ctx, &sub_planes, dlvl)?;
+                                            Ok((nlen as u32, df, exp_sa))
+                                        },
+                                    )
                                     .collect::<Result<Vec<_>>>()?;
 
                                 let n_chunks = 1 + n_pay_chunks as u32;
@@ -3459,33 +3581,36 @@ pub fn create_diff_with_opts(
                     let n_chunks = e.size.div_ceil(DELTA_CHUNK_BYTES as u64) as u32;
                     let parts: Vec<(u32, Vec<u8>, usize)> = (0..n_chunks)
                         .into_par_iter()
-                        .map(|ci| -> Result<(u32, Vec<u8>, usize)> {
-                            let f_new = File::open(&e.full)?;
-                            let f_old = File::open(&oe.full)?;
-                            let off = (ci as u64) * (DELTA_CHUNK_BYTES as u64);
-                            let nlen = ((e.size - off) as usize).min(DELTA_CHUNK_BYTES);
-                            let mut nbuf = vec![0u8; nlen];
-                            file_read_exact_at(&f_new, &mut nbuf, off)?;
+                        .map_init(
+                            || (zstd::zstd_safe::CCtx::create(), zstd::zstd_safe::CCtx::create()),
+                            |(sa_ctx, delta_ctx), ci| -> Result<(u32, Vec<u8>, usize)> {
+                                let f_new = File::open(&e.full)?;
+                                let f_old = File::open(&oe.full)?;
+                                let off = (ci as u64) * (DELTA_CHUNK_BYTES as u64);
+                                let nlen = ((e.size - off) as usize).min(DELTA_CHUNK_BYTES);
+                                let mut nbuf = vec![0u8; nlen];
+                                file_read_exact_at(&f_new, &mut nbuf, off)?;
 
-                            let mut o_off = off;
-                            if o_off >= oe.size {
-                                o_off = oe.size.saturating_sub(DELTA_CHUNK_BYTES as u64);
-                            }
-                            let olen = ((oe.size - o_off) as usize).min(DELTA_CHUNK_BYTES);
-                            let mut obuf = vec![0u8; olen];
-                            if olen > 0 {
-                                file_read_exact_at(&f_old, &mut obuf, o_off)?;
-                            }
-                            if xform == XFORM_X86_BCJ {
-                                x86_bcj_code(&mut nbuf, true);
-                                if olen > 0 {
-                                    x86_bcj_code(&mut obuf, true);
+                                let mut o_off = off;
+                                if o_off >= oe.size {
+                                    o_off = oe.size.saturating_sub(DELTA_CHUNK_BYTES as u64);
                                 }
-                            }
-                            let sa = zstd::bulk::compress(&nbuf, 3)?.len();
-                            let d_frame = zstd_compress_prefix(&obuf, &nbuf, dlvl)?;
-                            Ok((nlen as u32, d_frame, sa))
-                        })
+                                let olen = ((oe.size - o_off) as usize).min(DELTA_CHUNK_BYTES);
+                                let mut obuf = vec![0u8; olen];
+                                if olen > 0 {
+                                    file_read_exact_at(&f_old, &mut obuf, o_off)?;
+                                }
+                                if xform == XFORM_X86_BCJ {
+                                    x86_bcj_code(&mut nbuf, true);
+                                    if olen > 0 {
+                                        x86_bcj_code(&mut obuf, true);
+                                    }
+                                }
+                                let sa = zstd_compress_block_with_ctx(sa_ctx, &nbuf, 3)?.len();
+                                let d_frame = zstd_compress_prefix_with_ctx(delta_ctx, &obuf, &nbuf, dlvl)?;
+                                Ok((nlen as u32, d_frame, sa))
+                            },
+                        )
                         .collect::<Result<Vec<_>>>()?;
 
                     let mut c_raw = Vec::with_capacity(n_chunks as usize);
@@ -3601,7 +3726,7 @@ pub fn create_diff_with_opts(
 
     let comp_blocks: Vec<Vec<u8>> = block_ranges
         .par_iter()
-        .map(|&(start, end, raw_sz)| -> Result<Vec<u8>> {
+        .map_init(zstd::zstd_safe::CCtx::create, |cctx, &(start, end, raw_sz)| -> Result<Vec<u8>> {
             let mut raw = vec![0u8; raw_sz as usize];
             for ch in &uniq_chunks[start..end] {
                 let f = File::open(ch.path.as_ref().unwrap())?;
@@ -3609,7 +3734,7 @@ pub fn create_diff_with_opts(
                 file_read_exact_at(&f, dst, ch.file_off)?;
                 apply_chunk_xform(dst, ch.xform, true);
             }
-            zstd_compress_block(&raw, level)
+            zstd_compress_block_with_ctx(cctx, &raw, level)
         })
         .collect::<Result<Vec<_>>>()?;
 

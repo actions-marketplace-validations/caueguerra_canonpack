@@ -41,16 +41,11 @@ pub(super) fn canonicalize_arm64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: 
     let mut adrp_sb: Vec<u32> = Vec::with_capacity(tx_sz / 32);
     let mut lo12_sb: Vec<u16> = Vec::with_capacity(tx_sz / 32);
 
-    let mut adrp_age = [0u8; 32];
-    let n_ins = tx_sz / 4;
-    for idx in 0..n_ins {
-        let o = idx * 4;
-        let ins = u32::from_le_bytes(tc[o..o + 4].try_into().unwrap());
-        let pc = tx.addr.wrapping_add(o as u64);
-
-        for a in &mut adrp_age {
-            if *a > 0 { *a -= 1; }
-        }
+    let mut adrp_expire = [0usize; 32];
+    let (chunks, _) = tc.as_chunks_mut::<4>();
+    for (idx, chunk) in chunks.iter_mut().enumerate() {
+        let ins = u32::from_le_bytes(*chunk);
+        let pc = tx.addr.wrapping_add((idx * 4) as u64);
 
         if (ins & 0x7C00_0000) == 0x1400_0000 {
             let imm26_raw = ins & 0x03FF_FFFF;
@@ -60,7 +55,7 @@ pub(super) fn canonicalize_arm64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: 
                 let tgt_word = ((pc >> 2) as i64).wrapping_add(imm26 as i64) as u32;
                 bl_sb.push(tgt_word);
                 let masked = ins & 0xFC00_0000;
-                tc[o..o + 4].copy_from_slice(&masked.to_le_bytes());
+                *chunk = masked.to_le_bytes();
             } else {
                 // B (branch/tail-call): keep intra-function near branches (|imm26| < 32 KiB) verbatim in __text
                 // (0 sideband bytes!); sentinel-mask only far/tail-call B as absolute target word!
@@ -68,7 +63,7 @@ pub(super) fn canonicalize_arm64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: 
                     let tgt_word = ((pc >> 2) as i64).wrapping_add(imm26 as i64) as u32;
                     far_b_sb.push(tgt_word);
                     let masked = (ins & 0xFC00_0000) | ARM64_FAR_B_SENTINEL;
-                    tc[o..o + 4].copy_from_slice(&masked.to_le_bytes());
+                    *chunk = masked.to_le_bytes();
                 }
             }
         } else if let Some(rd) = arm64_adrp_rd(ins) {
@@ -78,19 +73,19 @@ pub(super) fn canonicalize_arm64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: 
             let tgt_page = ((pc >> 12) as i64).wrapping_add(imm21 as i64) as u32;
             adrp_sb.push(tgt_page);
             let masked = ins & 0x9F00_001F;
-            tc[o..o + 4].copy_from_slice(&masked.to_le_bytes());
+            *chunk = masked.to_le_bytes();
             if rd < 31 {
-                adrp_age[rd as usize] = ARM64_V2_ADRP_WIN;
+                adrp_expire[rd as usize] = idx + ARM64_V2_ADRP_WIN as usize;
             }
         } else if let Some((rn, imm12)) = arm64_is_page_lo12(ins) {
-            if rn < 31 && adrp_age[rn as usize] > 0 {
+            if rn < 31 && idx < adrp_expire[rn as usize] {
                 lo12_sb.push(imm12);
                 let masked = ins & !(0xFFF << 10);
-                tc[o..o + 4].copy_from_slice(&masked.to_le_bytes());
+                *chunk = masked.to_le_bytes();
                 let is_simd = (ins & 0x0400_0000) != 0;
                 let rd = (ins & 31) as u8;
                 if !is_simd && rd == rn {
-                    adrp_age[rn as usize] = 0;
+                    adrp_expire[rn as usize] = 0;
                 }
             }
         }
@@ -192,17 +187,12 @@ pub(super) fn reconstruct_arm64(body: &mut [u8], sideband: &[u8]) -> Result<()> 
     let mut ibl = 0usize;
     let mut iad = 0usize;
     let mut ilo = 0usize;
-    let mut adrp_age = [0u8; 32];
-    let n_ins = tx_sz / 4;
+    let mut adrp_expire = [0usize; 32];
+    let (chunks, _) = tc.as_chunks_mut::<4>();
 
-    for idx in 0..n_ins {
-        let o = idx * 4;
-        let ins = u32::from_le_bytes(tc[o..o + 4].try_into().unwrap());
-        let pc = tx_addr.wrapping_add(o as u64);
-
-        for a in &mut adrp_age {
-            if *a > 0 { *a -= 1; }
-        }
+    for (idx, chunk) in chunks.iter_mut().enumerate() {
+        let ins = u32::from_le_bytes(*chunk);
+        let pc = tx_addr.wrapping_add((idx * 4) as u64);
 
         if (ins & 0x7C00_0000) == 0x1400_0000 {
             if ibl >= n_bl { bail!("ARM64 bl sideband underrun"); }
@@ -210,7 +200,7 @@ pub(super) fn reconstruct_arm64(body: &mut [u8], sideband: &[u8]) -> Result<()> 
             ibl += 1;
             let imm26 = ((tgt_word as i64).wrapping_sub((pc >> 2) as i64) as u32) & 0x03FF_FFFF;
             let orig = (ins & 0xFC00_0000) | imm26;
-            tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+            *chunk = orig.to_le_bytes();
         } else if let Some(rd) = arm64_adrp_rd(ins) {
             if iad >= n_adrp { bail!("ARM64 adrp sideband underrun"); }
             let tgt_page = u32::from_le_bytes(adrp_b[iad * 4..iad * 4 + 4].try_into().unwrap());
@@ -219,20 +209,20 @@ pub(super) fn reconstruct_arm64(body: &mut [u8], sideband: &[u8]) -> Result<()> 
             let immlo = (imm21 & 3) << 29;
             let immhi = ((imm21 >> 2) & 0x7FFFF) << 5;
             let orig = (ins & 0x9F00_001F) | immlo | immhi;
-            tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+            *chunk = orig.to_le_bytes();
             if rd < 31 {
-                adrp_age[rd as usize] = 16;
+                adrp_expire[rd as usize] = idx + 16;
             }
         } else if let Some((rn, _)) = arm64_is_page_lo12(ins) {
-            if rn < 31 && adrp_age[rn as usize] > 0 {
+            if rn < 31 && idx < adrp_expire[rn as usize] {
                 if ilo >= n_lo12 { bail!("ARM64 lo12 sideband underrun"); }
                 let imm12 = u16::from_le_bytes(lo12_b[ilo * 2..ilo * 2 + 2].try_into().unwrap()) as u32;
                 ilo += 1;
                 let orig = (ins & !(0xFFF << 10)) | ((imm12 & 0xFFF) << 10);
-                tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+                *chunk = orig.to_le_bytes();
                 let rd = (ins & 31) as u8;
                 if rd == rn {
-                    adrp_age[rn as usize] = 0;
+                    adrp_expire[rn as usize] = 0;
                 }
             }
         }
@@ -299,17 +289,12 @@ pub(super) fn reconstruct_arm64_v2(body: &mut [u8], sideband: &[u8]) -> Result<(
 
     let tc = &mut body[tx_off..tx_off + tx_sz];
     let (mut ibl, mut ib, mut iad, mut ilo) = (0usize, 0usize, 0usize, 0usize);
-    let mut adrp_age = [0u8; 32];
-    let n_ins = tx_sz / 4;
+    let mut adrp_expire = [0usize; 32];
+    let (chunks, _) = tc.as_chunks_mut::<4>();
 
-    for idx in 0..n_ins {
-        let o = idx * 4;
-        let ins = u32::from_le_bytes(tc[o..o + 4].try_into().unwrap());
-        let pc = tx_addr.wrapping_add(o as u64);
-
-        for a in &mut adrp_age {
-            if *a > 0 { *a -= 1; }
-        }
+    for (idx, chunk) in chunks.iter_mut().enumerate() {
+        let ins = u32::from_le_bytes(*chunk);
+        let pc = tx_addr.wrapping_add((idx * 4) as u64);
 
         if (ins & 0x7C00_0000) == 0x1400_0000 {
             let imm26 = if (ins & 0x8000_0000) != 0 {
@@ -324,7 +309,7 @@ pub(super) fn reconstruct_arm64_v2(body: &mut [u8], sideband: &[u8]) -> Result<(
                 (rel as u32) & 0x03FF_FFFF
             };
             let orig = (ins & 0xFC00_0000) | imm26;
-            tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+            *chunk = orig.to_le_bytes();
         } else if let Some(rd) = arm64_adrp_rd(ins) {
             if iad >= n_adrp { bail!("ECA2 adrp sideband underrun"); }
             let tgt_page = u32::from_le_bytes(adrp_b[iad * 4..iad * 4 + 4].try_into().unwrap());
@@ -333,21 +318,21 @@ pub(super) fn reconstruct_arm64_v2(body: &mut [u8], sideband: &[u8]) -> Result<(
             let immlo = (imm21 & 3) << 29;
             let immhi = ((imm21 >> 2) & 0x7FFFF) << 5;
             let orig = (ins & 0x9F00_001F) | immlo | immhi;
-            tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+            *chunk = orig.to_le_bytes();
             if rd < 31 {
-                adrp_age[rd as usize] = ARM64_V2_ADRP_WIN;
+                adrp_expire[rd as usize] = idx + ARM64_V2_ADRP_WIN as usize;
             }
         } else if let Some((rn, _)) = arm64_is_page_lo12(ins) {
-            if rn < 31 && adrp_age[rn as usize] > 0 {
+            if rn < 31 && idx < adrp_expire[rn as usize] {
                 if ilo >= n_lo12 { bail!("ECA2 lo12 sideband underrun"); }
                 let imm12 = u16::from_le_bytes(lo12_b[ilo * 2..ilo * 2 + 2].try_into().unwrap()) as u32;
                 ilo += 1;
                 let orig = (ins & !(0xFFF << 10)) | ((imm12 & 0xFFF) << 10);
-                tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+                *chunk = orig.to_le_bytes();
                 let is_simd = (ins & 0x0400_0000) != 0;
                 let rd = (ins & 31) as u8;
                 if !is_simd && rd == rn {
-                    adrp_age[rn as usize] = 0;
+                    adrp_expire[rn as usize] = 0;
                 }
             }
         }
@@ -414,17 +399,12 @@ pub(super) fn reconstruct_arm64_v3(body: &mut [u8], sideband: &[u8]) -> Result<(
 
     let tc = &mut body[tx_off..tx_off + tx_sz];
     let (mut ibl, mut ifb, mut iad, mut ilo) = (0usize, 0usize, 0usize, 0usize);
-    let mut adrp_age = [0u8; 32];
-    let n_ins = tx_sz / 4;
+    let mut adrp_expire = [0usize; 32];
+    let (chunks, _) = tc.as_chunks_mut::<4>();
 
-    for idx in 0..n_ins {
-        let o = idx * 4;
-        let ins = u32::from_le_bytes(tc[o..o + 4].try_into().unwrap());
-        let pc = tx_addr.wrapping_add(o as u64);
-
-        for a in &mut adrp_age {
-            if *a > 0 { *a -= 1; }
-        }
+    for (idx, chunk) in chunks.iter_mut().enumerate() {
+        let ins = u32::from_le_bytes(*chunk);
+        let pc = tx_addr.wrapping_add((idx * 4) as u64);
 
         if (ins & 0x7C00_0000) == 0x1400_0000 {
             if (ins & 0x8000_0000) != 0 {
@@ -433,14 +413,14 @@ pub(super) fn reconstruct_arm64_v3(body: &mut [u8], sideband: &[u8]) -> Result<(
                 ibl += 1;
                 let imm26 = ((tgt_word as i64).wrapping_sub((pc >> 2) as i64) as u32) & 0x03FF_FFFF;
                 let orig = (ins & 0xFC00_0000) | imm26;
-                tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+                *chunk = orig.to_le_bytes();
             } else if (ins & 0x03FF_FFFF) == ARM64_FAR_B_SENTINEL {
                 if ifb >= n_far_b { bail!("ECA3 far_b sideband underrun"); }
                 let tgt_word = far_b_v[ifb];
                 ifb += 1;
                 let imm26 = ((tgt_word as i64).wrapping_sub((pc >> 2) as i64) as u32) & 0x03FF_FFFF;
                 let orig = (ins & 0xFC00_0000) | imm26;
-                tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+                *chunk = orig.to_le_bytes();
             }
         } else if let Some(rd) = arm64_adrp_rd(ins) {
             if iad >= n_adrp { bail!("ECA3 adrp sideband underrun"); }
@@ -450,21 +430,21 @@ pub(super) fn reconstruct_arm64_v3(body: &mut [u8], sideband: &[u8]) -> Result<(
             let immlo = (imm21 & 3) << 29;
             let immhi = ((imm21 >> 2) & 0x7FFFF) << 5;
             let orig = (ins & 0x9F00_001F) | immlo | immhi;
-            tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+            *chunk = orig.to_le_bytes();
             if rd < 31 {
-                adrp_age[rd as usize] = ARM64_V2_ADRP_WIN;
+                adrp_expire[rd as usize] = idx + ARM64_V2_ADRP_WIN as usize;
             }
         } else if let Some((rn, _)) = arm64_is_page_lo12(ins) {
-            if rn < 31 && adrp_age[rn as usize] > 0 {
+            if rn < 31 && idx < adrp_expire[rn as usize] {
                 if ilo >= n_lo12 { bail!("ECA3 lo12 sideband underrun"); }
                 let imm12 = u16::from_le_bytes([lo12_b0[ilo], lo12_b1[ilo]]) as u32;
                 ilo += 1;
                 let orig = (ins & !(0xFFF << 10)) | ((imm12 & 0xFFF) << 10);
-                tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+                *chunk = orig.to_le_bytes();
                 let is_simd = (ins & 0x0400_0000) != 0;
                 let rd = (ins & 31) as u8;
                 if !is_simd && rd == rn {
-                    adrp_age[rn as usize] = 0;
+                    adrp_expire[rn as usize] = 0;
                 }
             }
         }
