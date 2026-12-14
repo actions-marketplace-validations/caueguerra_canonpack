@@ -436,12 +436,12 @@ impl RangeSource for HttpRangeSource {
                 return Ok(parts);
             }
         }
-        // Fallback: sequential/keep-alive single-range GETs (called inside Rayon par_iter across batches!)
-        let mut out = Vec::with_capacity(ranges.len());
-        for &(off, len) in ranges {
-            out.push(self.fetch_single(off, len, false)?);
-        }
-        Ok(out)
+        // Fallback: concurrent single-range keep-alive GETs via Rayon
+        use rayon::prelude::*;
+        ranges
+            .par_iter()
+            .map(|&(off, len)| self.fetch_single(off, len, false))
+            .collect::<Result<Vec<_>>>()
     }
 
     fn total_bytes_read(&self) -> u64 {
@@ -473,7 +473,18 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > hay.len() {
         return None;
     }
-    hay.windows(needle.len()).position(|w| w == needle)
+    let first = needle[0];
+    let limit = hay.len() - needle.len() + 1;
+    let mut i = 0;
+    while i < limit {
+        let rel = hay[i..limit].iter().position(|&b| b == first)?;
+        let idx = i + rel;
+        if &hay[idx..idx + needle.len()] == needle {
+            return Some(idx);
+        }
+        i = idx + 1;
+    }
+    None
 }
 
 fn parse_multipart_byteranges(body: &[u8], boundary: &str, expected: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {

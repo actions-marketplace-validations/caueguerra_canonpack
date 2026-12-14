@@ -10,6 +10,7 @@ Content-defined chunking tools (`zchunk`, `casync`/`desync`, OCI `zstd:chunked`)
 | `llvm-libs 23.1.3 → 23.1.5` (skipped `23.1.4`) | 43.46 MB | 51.52 MB (3 reqs) | **37.30 MB** (-14.2%) | **6.88 MB** (-84.2%, 7 reqs) | **1.43 MB** (-96.7%) |
 | `nodejs 26.8.1 → 26.8.2` (65 MB, 63 MB ELF) | 17.08 MB | 16.63 MB (3 reqs) | **14.32 MB** (-16.2%) | **1.52 MB** (-91.1%, 2 reqs) | **0.21 MB** (-98.8%) |
 
+- **v0.7.4 sync performance:** Across the three Arch updates above, median multi-range sync time fell **37–41% on macOS arm64** and **28–34% on Linux x86-64** compared with the recorded v0.7.0 runs. Transfer sizes and request counts were unchanged. [Benchmark details](#benchmarks)
 - **Controlled baseline:** Canonicalizing `llvm-libs` / `nodejs` into a single solid `zstd -22 --ultra --long=27` stream yields `36.85` / `14.09 MB`—beating `tar | xz --x86 -9` (BCJ + LZMA2: `39.23` / `15.23 MB`) by 6.1–7.5% before chunking; chunking for HTTP Range sync adds only `+1.23%` / `+1.67%` overhead.
 - **Technical report & ablations (including rejected approaches):** [`docs/PAPER.md`](docs/PAPER.md)
 - **Wire format specification:** [`docs/FORMAT.md`](docs/FORMAT.md)
@@ -20,7 +21,7 @@ Content-defined chunking tools (`zchunk`, `casync`/`desync`, OCI `zstd:chunked`)
 </p>
 
 <p align="center">
-  <img src="docs/assets/benchmarks.svg" alt="Update wire sizes across Linux ELF, Rust LTO, OCI Docker, and BF16 checkpoints" width="100%"/>
+  <img src="docs/assets/benchmarks.svg" alt="Update sizes for four workloads and v0.7.0 versus v0.7.4 HTTP sync times on macOS and Linux" width="100%"/>
 </p>
 
 <p align="center">
@@ -33,16 +34,19 @@ Content-defined chunking tools (`zchunk`, `casync`/`desync`, OCI `zstd:chunked`)
 
 ### 1. Stripped Arch Linux packages vs. `zchunk`, `desync`, and `zstd --patch-from`
 
-Reproducible via `benchmarks/repro.py` over a real HTTP/1.1 Range server (`40 ms` simulated WAN RTT, Ed25519 verified, `--reflink --atomic`, exact `SHA-256`, symlink, and mode check). Raw `v0.7.0` results are checked into [`benchmarks/data/repro_v0_7_0_rtt40.json`](benchmarks/data/repro_v0_7_0_rtt40.json) (macOS arm64) and [`benchmarks/data/linux_x86_64_rtt40.json`](benchmarks/data/linux_x86_64_rtt40.json) (native Linux x86-64 CI, matching to the exact byte).
+`benchmarks/repro.py` runs a loopback HTTP/1.1 Range server with 40 ms simulated RTT. Each sync uses four threads, Ed25519 verification and `--reflink --atomic`. The benchmark checks SHA-256, symlinks and modes. Times below are medians of three runs on macOS arm64. The v0.7.4 measurements use [1e22530](https://github.com/caueguerra/canonpack/commit/1e22530), before the version bump. The Rust, `desync` and `diff -l19` figures are from earlier runs.
+
+Raw reports: macOS arm64 [v0.7.0](benchmarks/data/repro_v0_7_0_rtt40.json) / [v0.7.4](benchmarks/data/repro_v0_7_4_rtt40.json) · Linux x86-64 [v0.7.0](benchmarks/data/linux_x86_64_v0_7_0_rtt40.json) / [v0.7.4](benchmarks/data/linux_x86_64_rtt40.json) ([CI run](https://github.com/caueguerra/canonpack/actions/runs/49329513517)). These are separate runs, not a controlled comparison on identical hardware.
 
 | Package transition | Official `.pkg.tar.zst` | `canonpack` full `.cpk` | `zchunk` 1.5.5 (`zckdl` HTTP) | `desync` v1.1.5 (16K HTTP) | Cached-tar `zstd -9 --patch-from` | `canonpack` multi-range HTTP `sync` | `canonpack diff`/`apply` (`-l9` / `-l19`) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `llvm-libs 23.1.4 → 23.1.5` (173 MB, 4 ELFs) | 43.46 MB | **37.30 MB** (-14.2%) | 51.38 MB (3 reqs, full 58.90 MB) | 57.21 MB (6,780 reqs, 75.7 s) | 21.09 MB | **5.84 MB** (-86.6%, 6 reqs, 1.66 s) | **1.64 MB** (-96.2%) / **1.33 MB** (-96.9%) |
-| `llvm-libs 23.1.3 → 23.1.5` (skipped `23.1.4`) | 43.46 MB | **37.30 MB** (-14.2%) | 51.52 MB (3 reqs, full 58.90 MB) | 57.40 MB (6,815 reqs, 75.9 s) | 21.93 MB | **6.88 MB** (-84.2%, 7 reqs, 1.65 s) | **1.75 MB** (-96.0%) / **1.43 MB** (-96.7%) |
-| `nodejs 26.8.1 → 26.8.2` (65 MB, 63 MB ELF) | 17.08 MB | **14.32 MB** (-16.2%) | 16.63 MB (3 reqs, full 23.34 MB) | 18.70 MB (2,299 reqs, 25.7 s) | 5.02 MB | **1.52 MB** (-91.1%, 2 reqs, 0.69 s) | **0.27 MB** (-98.4%) / **0.21 MB** (-98.8%) |
+| `llvm-libs 23.1.4 → 23.1.5` (173 MB, 4 ELFs) | 43.46 MB | **37.30 MB** (-14.2%) | 51.38 MB (3 reqs, full 58.90 MB) | 57.21 MB (6,780 reqs, 75.7 s) | 21.09 MB | **5.84 MB** (-86.6%, 6 reqs, 0.98 s) | **1.64 MB** (-96.2%) / **1.33 MB** (-96.9%) |
+| `llvm-libs 23.1.3 → 23.1.5` (skipped `23.1.4`) | 43.46 MB | **37.30 MB** (-14.2%) | 51.52 MB (3 reqs, full 58.90 MB) | 57.40 MB (6,815 reqs, 75.9 s) | 21.93 MB | **6.88 MB** (-84.2%, 7 reqs, 1.01 s) | **1.75 MB** (-96.0%) / **1.43 MB** (-96.7%) |
+| `nodejs 26.8.1 → 26.8.2` (65 MB, 63 MB ELF) | 17.08 MB | **14.32 MB** (-16.2%) | 16.63 MB (3 reqs, full 23.34 MB) | 18.70 MB (2,299 reqs, 25.7 s) | 5.02 MB | **1.52 MB** (-91.1%, 2 reqs, 0.43 s) | **0.27 MB** (-98.4%) / **0.21 MB** (-98.8%) |
 | `rust 1.99.0 → 1.99.1` (324 MB, ELFs + `.rmeta`/`.rlib`) | 83.84 MB | 86.84 MB | — | — (raw CDC: 96.4 MB) | 58.23 MB | 74.76 MB (-10.8%; see notes below) | **22.58 MB** (-73.1%) / **16.15 MB** (-80.7%) |
 
 - **Controlled full-archive ablation:** Canonicalizing `llvm-libs 23.1.5` and `nodejs 26.8.2` into a single uncompressed stream and running `zstd -22 --ultra --long=27` directly yields **`36.85 MB` / `14.09 MB`**—beating raw `tar | zstd -22 --long=27` (`42.87` / `17.06 MB`) by **14.0–17.4%** and `tar | xz --x86 -9` (`39.23` / `15.23 MB`, BCJ + LZMA2) by **6.1–7.5%** before chunking even enters. Adding chunking + split-entropy framing for HTTP Range sync adds **`+1.23%` to `+1.67%`** overhead (`37.30` / `14.32 MB`), while transferring **8.8× less wire than `zchunk`** on `llvm-libs` and **10.9× less than `zchunk`** on `nodejs` (even though `zchunk` already batches into 3 HTTP requests).
+- **Single-range fallback:** When the server rejected multi-range requests, parallel fetching reduced the `nodejs` sync median from **2.28 s to 0.86 s** on macOS and **4.12 s to 1.64 s** on Linux versus v0.7.0. These are simulated RTT results, not live CDN measurements.
 - RFC 9110 `multipart/byteranges` batches `llvm-libs` from `241 → 6` HTTP requests (`nodejs`: `37 → 2`), with automatic fallback to keep-alive single-range GETs on servers that return `400`/`416`/`501` (such as S3 and GitHub Releases CDN).
 - On Arch `rust`, `.rmeta` internal `LazyValue` offsets and bit-packed `.llvmbc` inside `.rlib` archives resist stateless CDC; `canonpack diff`/`apply` (a zero-cache pairwise delta mode, analogous to `zstd --patch-from` or `Zucchini` without requiring a retained base tarball) reduces the update to **`16.15 MB` (-80.7%)**.
 
@@ -152,7 +156,7 @@ canonpack -t4 --pubkey release.pub --reflink --atomic apply ./old-dir ./update.c
 
 - **GitHub Action (`action.yml`):** Dual-publish `.cpk` alongside existing `.tar.gz`/`.zip` releases:
   ```yaml
-  - uses: caueguerra/canonpack@v0.7.3
+  - uses: caueguerra/canonpack@v0.7.4
     with:
       mode: import          # or "pack" for a directory
       source: dist/myapp-v2.tar.gz
@@ -191,7 +195,7 @@ cargo build --release --locked
 
 - **Status:** Early release (`v0.7`). The `CPX5` format is guarded by committed golden compatibility tests (`tests/golden/`), but external APIs and CLI flags may still evolve before `v1.0`.
 - **Where stateless HTTP sync has lower gains:** Unstripped binaries with large `.symtab`/`.debug_*` sections, ARM64 builds with heavy compiler codegen churn (e.g. Homebrew `libLLVM.23.1.dylib`, where single-file sync saves 23% while `diff -l19` still reaches -86.5%), and non-ELF opaque binary blobs like Rust `.rmeta`/`.rlib` or fine-tuned BF16 weights where every value shifts by a few ULPs (use `diff`/`apply` for those).
-- **Peak sync memory:** Streaming canonicalization holds roughly 1× the largest canonicalized binary in RAM (`~200 MiB` on 173 MB `llvm-libs`, `~83 MiB` on 65 MB `nodejs`).
+- **Peak sync memory:** v0.7.4 processes canonical base binaries one at a time. Median peak RSS for multi-range sync on macOS arm64 was 265–267 MiB for `llvm-libs` and 105 MiB for `nodejs`.
 - **Metadata scope:** Preserves regular files, directories, symlinks, and POSIX permission bits (`07777` on Unix). Timestamps (`mtime`), UID/GID ownership, hardlinks, ACLs, and xattrs are not stored.
 
 ## License
